@@ -16,6 +16,8 @@ if [[ -r /etc/debian_version ]]; then
     sudo apt-get install -y "${packages[@]}"
 elif [[ -r /etc/arch-release ]]; then
     packages=(tpm2-tss tpm2-tools openssl)
+    # Releases link OpenSSL 3, a separate package once the default is OpenSSL 4.
+    if pacman -Si openssl-3 >/dev/null 2>&1; then packages+=(openssl-3); fi
     if (( build )); then packages+=(base-devel pkgconf); fi
     sudo pacman -S --needed "${packages[@]}"
 elif command -v dnf >/dev/null 2>&1; then

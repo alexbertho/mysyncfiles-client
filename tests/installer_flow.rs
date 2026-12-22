@@ -82,7 +82,7 @@ impl InstallerFixture {
         executable(
             &binary,
             &format!(
-                "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'mysync 0.3.0';;\n  doctor) if [ \"${{MYSYNC_TEST_REQUIRE_EK_CERT:-}}\" = 1 ] && [ \"$2\" != --ek-cert ]; then echo 'EK cert missing' >&2; exit 1; fi; {};;\n  setup) if [ \"$2\" = --help ]; then {}; fi; test -t 0 || exit 23; printf '%s\\n' \"$*\" > \"$MYSYNC_TEST_SETUP_CALLED\"; exit \"${{MYSYNC_TEST_SETUP_EXIT:-0}}\";;\n  *) exit 1;;\nesac\n",
+                "#!/bin/sh\nif [ -e \"${{MYSYNC_TEST_ROOT:-/nonexistent}}/libraries-missing\" ]; then exit 127; fi\ncase \"$1\" in\n  --version) echo 'mysync 0.3.0';;\n  doctor) if [ \"${{MYSYNC_TEST_REQUIRE_EK_CERT:-}}\" = 1 ] && [ \"$2\" != --ek-cert ]; then echo 'EK cert missing' >&2; exit 1; fi; {};;\n  setup) if [ \"$2\" = --help ]; then {}; fi; test -t 0 || exit 23; printf '%s\\n' \"$*\" > \"$MYSYNC_TEST_SETUP_CALLED\"; exit \"${{MYSYNC_TEST_SETUP_EXIT:-0}}\";;\n  *) exit 1;;\nesac\n",
                 if doctor_ok {
                     r#"if [ -e "$MYSYNC_TEST_ROOT/needs-ek" ]; then
     if [ "${2:-}" != --ek-cert ]; then
@@ -582,6 +582,55 @@ cp "$MYSYNC_TEST_ROOT/tool-templates/"* "$MYSYNC_TEST_INSTALL_BIN/"
         "pacman -S --needed tpm2-tools\n"
     );
     assert!(fixture.root.join("setup-called").exists());
+    Ok(())
+}
+
+#[test]
+fn installer_offers_the_openssl_release_the_client_links_on_arch() -> Result<()> {
+    for (openssl_3_packaged, packages) in
+        [(true, "tpm2-tss openssl-3"), (false, "tpm2-tss openssl")]
+    {
+        let fixture = InstallerFixture::new(true)?;
+        fixture.cachyos()?;
+        fs::write(fixture.root.join("libraries-missing"), "")?;
+        executable(
+            &fixture.mocks.join("ldd"),
+            "#!/bin/sh\nprintf '\\tlibssl.so.3 => not found\\n\\tlibcrypto.so.3 => not found\\n'\n",
+        )?;
+        executable(
+            &fixture.mocks.join("pacman"),
+            &format!(
+                "#!/bin/sh\n[ \"$*\" = '-Si openssl-3' ] && {}\n",
+                if openssl_3_packaged {
+                    "exit 0"
+                } else {
+                    "exit 1"
+                }
+            ),
+        )?;
+        executable(
+            &fixture.mocks.join("sudo"),
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$MYSYNC_TEST_ROOT/package-installs\"\nrm \"$MYSYNC_TEST_ROOT/libraries-missing\"\n",
+        )?;
+        let output = fixture.run("200")?;
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains(&format!("sudo pacman -S --needed {packages};")),
+            "{error}"
+        );
+        fixture.assert_not_installed();
+        let output = fixture.run_interactive_with_input("0", false, b"y\n\n\n")?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("package-installs"))?,
+            format!("pacman -S --needed {packages}\n")
+        );
+    }
     Ok(())
 }
 
@@ -1368,6 +1417,7 @@ fn tpm_dependency_installer_includes_source_build_headers() -> Result<()> {
         &fixture.mocks.join("sudo"),
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$MYSYNC_TEST_ROOT/dependency-packages\"\n",
     )?;
+    executable(&fixture.mocks.join("pacman"), "#!/bin/sh\nexit 0\n")?;
     let template = include_str!("../deploy/install-tpm-deps.sh");
     for (debian, arch, expected) in [
         (
@@ -1375,7 +1425,7 @@ fn tpm_dependency_installer_includes_source_build_headers() -> Result<()> {
             false,
             "build-essential pkg-config libssl-dev libtss2-dev",
         ),
-        (false, true, "base-devel pkgconf"),
+        (false, true, "openssl openssl-3 base-devel pkgconf"),
     ] {
         let script = template
             .replace(

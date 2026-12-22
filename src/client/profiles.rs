@@ -182,7 +182,14 @@ pub async fn daemon_all() -> Result<()> {
         let api = Arc::new(Api::new(&config)?);
         let activity = Arc::new(Mutex::new(DaemonState::Starting));
         if config.web_status_enabled {
-            bridge_profiles.push((api.clone(), activity.clone()));
+            bridge_profiles.push(super::local_api::BridgeProfile {
+                api: api.clone(),
+                activity: activity.clone(),
+                storage: Some(super::conflicts::Storage {
+                    config_path: path.clone(),
+                    root: config.root.clone(),
+                }),
+            });
         }
         prepared.push((name, path, config, api, activity));
     }
