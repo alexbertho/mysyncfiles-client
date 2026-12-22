@@ -268,6 +268,28 @@ impl Api {
         Ok(claims)
     }
 
+    /// Signed by the pinned origin for this enrollment only. Reading and
+    /// resolving keep the consents already required for files and directories.
+    pub(super) fn verify_conflict_ticket(
+        &self,
+        ticket: &str,
+    ) -> Result<crate::conflict_protocol::Ticket> {
+        use crate::conflict_protocol::{Operation, Ticket};
+        let claims = Ticket::verify(
+            ticket,
+            &self.origin_key,
+            &self.web_origin()?,
+            self.signer.device(),
+            crate::auth_protocol::now(),
+        )?;
+        anyhow::ensure!(self.web_files_enabled, "files_read_disabled");
+        anyhow::ensure!(
+            !matches!(claims.operation, Operation::Resolve { .. }) || self.web_management_enabled,
+            "files_manage_disabled"
+        );
+        Ok(claims)
+    }
+
     pub(super) async fn authorize_runner(
         &self,
         ticket: String,

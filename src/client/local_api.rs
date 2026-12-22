@@ -1,5 +1,5 @@
 //! Loopback bridge. Code execution requires its own one-use server authorization.
-use super::Api;
+use super::{Api, conflicts::Storage};
 use crate::{
     auth_protocol::{now, random_secret},
     web_status_protocol::*,
@@ -37,6 +37,10 @@ struct BridgeState {
     proof_limit: Semaphore,
     runner: super::runner::Runner,
     runner_limit: Semaphore,
+    started_at: i64,
+    storage: Option<Storage>,
+    conflict_attempts: Mutex<VecDeque<Instant>>,
+    conflict_limit: Semaphore,
 }
 
 /// Dropping this guard stops the bridge and all accepted connections.
@@ -80,7 +84,12 @@ fn optional_ipv6(result: std::io::Result<TcpListener>) -> std::io::Result<Option
     }
 }
 
-type BridgeProfile = (Arc<Api>, Arc<Mutex<DaemonState>>);
+pub struct BridgeProfile {
+    pub api: Arc<Api>,
+    pub activity: Arc<Mutex<DaemonState>>,
+    /// Without it, the bridge does not serve conflicts.
+    pub storage: Option<Storage>,
+}
 
 impl LocalBridge {
     pub fn start(api: Arc<Api>, activity: Arc<Mutex<DaemonState>>) -> Result<Self> {
@@ -88,7 +97,12 @@ impl LocalBridge {
     }
 
     fn start_on_port(api: Arc<Api>, activity: Arc<Mutex<DaemonState>>, port: u16) -> Result<Self> {
-        Self::start_profiles_on_port(vec![(api, activity)], port)
+        let profile = BridgeProfile {
+            api,
+            activity,
+            storage: None,
+        };
+        Self::start_profiles_on_port(vec![profile], port)
     }
 
     pub fn start_many(profiles: Vec<BridgeProfile>) -> Result<Self> {
@@ -97,7 +111,12 @@ impl LocalBridge {
 
     fn start_profiles_on_port(profiles: Vec<BridgeProfile>, port: u16) -> Result<Self> {
         let mut states = HashMap::new();
-        for (api, activity) in profiles {
+        for profile in profiles {
+            let BridgeProfile {
+                api,
+                activity,
+                storage,
+            } = profile;
             let origin = api.web_origin()?;
             anyhow::ensure!(
                 !states.contains_key(&origin),
@@ -115,6 +134,10 @@ impl LocalBridge {
                     proof_limit: Semaphore::new(1),
                     runner: super::runner::Runner::default(),
                     runner_limit: Semaphore::new(2),
+                    started_at: now(),
+                    storage,
+                    conflict_attempts: Mutex::new(VecDeque::new()),
+                    conflict_limit: Semaphore::new(2),
                 }),
             );
         }
@@ -249,6 +272,9 @@ async fn handle_allowed(state: &BridgeState, request: Request<Body>) -> Response
     if request.uri().path() == "/v1/editor" {
         return editor(state, request).await;
     }
+    if request.uri().path() == "/v1/conflicts" {
+        return conflicts(state, request).await;
+    }
     let headers = request.headers();
     if request.uri().scheme().is_some()
         || request.uri().authority().is_some()
@@ -319,18 +345,8 @@ async fn handle_allowed(state: &BridgeState, request: Request<Body>) -> Response
     let Ok(_permit) = state.proof_limit.try_acquire() else {
         return failure(StatusCode::TOO_MANY_REQUESTS, "status_busy");
     };
-    {
-        let mut attempts = state.attempts.lock().unwrap();
-        while attempts
-            .front()
-            .is_some_and(|t| t.elapsed() >= Duration::from_secs(60))
-        {
-            attempts.pop_front();
-        }
-        if attempts.len() >= 6 {
-            return failure(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
-        }
-        attempts.push_back(Instant::now());
+    if !within_rate(&state.attempts, 6) {
+        return failure(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
     let claims = match state.api.verify_status_ticket(&ticket) {
         Ok(claims) => claims,
@@ -351,15 +367,8 @@ async fn handle_allowed(state: &BridgeState, request: Request<Body>) -> Response
     if claims.origin != state.origin {
         return failure(StatusCode::FORBIDDEN, "origin_refused");
     }
-    {
-        let mut used = state.used.lock().unwrap();
-        used.retain(|_, expiry| *expiry > now());
-        if used
-            .insert(claims.challenge_id.clone(), claims.expires_at)
-            .is_some()
-        {
-            return failure(StatusCode::CONFLICT, "challenge_used");
-        }
+    if !first_use(state, claims.challenge_id.clone(), claims.expires_at) {
+        return failure(StatusCode::CONFLICT, "challenge_used");
     }
     let daemon_state = *state.activity.lock().unwrap();
     let (communication, last_authenticated_at) = state.api.communication();
@@ -393,7 +402,30 @@ async fn handle_allowed(state: &BridgeState, request: Request<Body>) -> Response
     }
 }
 
-async fn editor(state: &BridgeState, request: Request<Body>) -> Response {
+fn within_rate(attempts: &Mutex<VecDeque<Instant>>, per_minute: usize) -> bool {
+    let mut attempts = attempts.lock().unwrap();
+    while attempts
+        .front()
+        .is_some_and(|t| t.elapsed() >= Duration::from_secs(60))
+    {
+        attempts.pop_front();
+    }
+    if attempts.len() >= per_minute {
+        return false;
+    }
+    attempts.push_back(Instant::now());
+    true
+}
+
+fn first_use(state: &BridgeState, id: String, expires_at: i64) -> bool {
+    let mut used = state.used.lock().unwrap();
+    used.retain(|_, expiry| *expiry > now());
+    used.insert(id, expires_at).is_none()
+}
+
+/// Policy shared by the POST endpoints. Some response means that the request
+/// is a preflight or was refused, and must not be processed further.
+fn post_policy(request: &Request<Body>) -> Option<Response> {
     let headers = request.headers();
     if request.uri().scheme().is_some()
         || request.uri().authority().is_some()
@@ -402,7 +434,7 @@ async fn editor(state: &BridgeState, request: Request<Body>) -> Response {
             .iter()
             .any(|name| headers.contains_key(*name))
     {
-        return failure(StatusCode::BAD_REQUEST, "invalid_request");
+        return Some(failure(StatusCode::BAD_REQUEST, "invalid_request"));
     }
     if request.method() == Method::OPTIONS {
         let allowed = header(headers, "access-control-request-headers").is_some_and(|value| {
@@ -416,7 +448,7 @@ async fn editor(state: &BridgeState, request: Request<Body>) -> Response {
                     .all(|s| s == BRIDGE_HEADER || s == "content-type")
         });
         if header(headers, "access-control-request-method") != Some("POST") || !allowed {
-            return failure(StatusCode::FORBIDDEN, "preflight_refused");
+            return Some(failure(StatusCode::FORBIDDEN, "preflight_refused"));
         }
         let mut response = StatusCode::NO_CONTENT.into_response();
         response.headers_mut().insert(
@@ -433,32 +465,101 @@ async fn editor(state: &BridgeState, request: Request<Body>) -> Response {
                 "true".parse().unwrap(),
             );
         }
-        return response;
+        return Some(response);
     }
     if request.method() != Method::POST
         || header(headers, BRIDGE_HEADER) != Some("1")
         || header(headers, "content-type") != Some("application/json")
     {
-        return failure(StatusCode::FORBIDDEN, "invalid_request");
+        return Some(failure(StatusCode::FORBIDDEN, "invalid_request"));
+    }
+    None
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TicketInput {
+    ticket: String,
+}
+
+async fn ticket_input(request: Request<Body>) -> Option<String> {
+    let bytes = to_bytes(request.into_body(), MAX_JSON_BYTES).await.ok()?;
+    let input: TicketInput = serde_json::from_slice(&bytes).ok()?;
+    Some(input.ticket)
+}
+
+/// Each request carries a one-use ticket naming the only operation it allows.
+async fn conflicts(state: &BridgeState, request: Request<Body>) -> Response {
+    if let Some(response) = post_policy(&request) {
+        return response;
+    }
+    let Some(storage) = state.storage.clone() else {
+        return failure(StatusCode::NOT_FOUND, "conflicts_unavailable");
+    };
+    let Ok(_permit) = state.conflict_limit.try_acquire() else {
+        return failure(StatusCode::TOO_MANY_REQUESTS, "conflicts_busy");
+    };
+    if !within_rate(&state.conflict_attempts, 60) {
+        return failure(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    }
+    let Some(ticket) = ticket_input(request).await else {
+        return failure(StatusCode::BAD_REQUEST, "invalid_ticket");
+    };
+    let claims = match state.api.verify_conflict_ticket(&ticket) {
+        Ok(claims) => claims,
+        Err(error) => {
+            return failure(
+                StatusCode::FORBIDDEN,
+                match error.to_string().as_str() {
+                    "files_read_disabled" => "files_read_disabled",
+                    "files_manage_disabled" => "files_manage_disabled",
+                    _ => "invalid_ticket",
+                },
+            );
+        }
+    };
+    // Used tickets are only remembered by this process: refuse those a
+    // previous one may have accepted.
+    if claims.issued_at < state.started_at || !first_use(state, claims.ticket_id, claims.expires_at)
+    {
+        return failure(StatusCode::CONFLICT, "ticket_used");
+    }
+    // A started resolution completes even if the browser stops waiting.
+    let result =
+        tokio::task::spawn_blocking(move || super::conflicts::run(&storage, claims.operation))
+            .await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(error)) => {
+            let text = error.to_string();
+            match super::conflicts::REFUSALS
+                .iter()
+                .find(|code| **code == text)
+            {
+                Some(code) => failure(StatusCode::CONFLICT, code),
+                None => {
+                    eprintln!("conflict request failed: {error:#}");
+                    failure(StatusCode::INTERNAL_SERVER_ERROR, "conflict_failed")
+                }
+            }
+        }
+        Err(_) => failure(StatusCode::INTERNAL_SERVER_ERROR, "conflict_failed"),
+    }
+}
+
+async fn editor(state: &BridgeState, request: Request<Body>) -> Response {
+    if let Some(response) = post_policy(&request) {
+        return response;
     }
     let Ok(_permit) = state.runner_limit.try_acquire() else {
         return failure(StatusCode::TOO_MANY_REQUESTS, "runner_busy");
     };
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Input {
-        ticket: String,
-    }
-    let input = match to_bytes(request.into_body(), MAX_JSON_BYTES).await {
-        Ok(bytes) => serde_json::from_slice::<Input>(&bytes).ok(),
-        Err(_) => None,
-    };
-    let Some(input) = input.filter(|input| valid_secret(&input.ticket)) else {
+    let Some(ticket) = ticket_input(request).await.filter(|t| valid_secret(t)) else {
         return failure(StatusCode::BAD_REQUEST, "invalid_ticket");
     };
     let authorization = match state
         .api
-        .authorize_runner(input.ticket, state.instance_id.clone())
+        .authorize_runner(ticket, state.instance_id.clone())
         .await
     {
         Ok(value) => value,
@@ -510,6 +611,10 @@ mod tests {
             proof_limit: Semaphore::new(1),
             runner: super::super::runner::Runner::default(),
             runner_limit: Semaphore::new(2),
+            started_at: now(),
+            storage: None,
+            conflict_attempts: Mutex::new(VecDeque::new()),
+            conflict_limit: Semaphore::new(2),
         }))
     }
 
@@ -558,10 +663,13 @@ mod tests {
         let first = state()?;
         assert!(
             LocalBridge::start_profiles_on_port(
-                vec![
-                    (first.api.clone(), first.activity.clone()),
-                    (first.api.clone(), first.activity.clone())
-                ],
+                (0..2)
+                    .map(|_| BridgeProfile {
+                        api: first.api.clone(),
+                        activity: first.activity.clone(),
+                        storage: None,
+                    })
+                    .collect(),
                 0
             )
             .is_err()
@@ -724,6 +832,170 @@ mod tests {
         assert_eq!(
             state.api.communication(),
             (CommunicationState::Unknown, None)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn conflict_tickets_are_one_use_consented_and_bound_to_this_device() -> Result<()> {
+        use crate::conflict_protocol::{Operation, Resolution, Ticket};
+        let dir = tempfile::tempdir()?;
+        let store = dir.path().join(".mysync-conflicts");
+        std::fs::create_dir(&store)?;
+        let name = format!("a.txt.conflict-{}", "a".repeat(32));
+        std::fs::write(store.join(&name), "mine")?;
+        let config = |files: bool, manage: bool| -> Result<super::super::ClientConfig> {
+            Ok(serde_json::from_value(serde_json::json!({
+                "server":"https://sync.example.com", "server_public_key":hex::encode(ed25519_dalek::SigningKey::from_bytes(&[7;32]).verifying_key().to_bytes()),
+                "identity":{"device":"test", "public":"", "private":"", "ek_kind":"rsa", "tcti":"device:/no-tpm-for-probes"},
+                "root":"/unused", "web_files_enabled":files, "web_management_enabled":manage
+            }))?)
+        };
+        let bridge = |files, manage| -> Result<Arc<BridgeState>> {
+            let mut bridge = state()?;
+            let inner = Arc::get_mut(&mut bridge).unwrap();
+            inner.api = Arc::new(Api::new(&config(files, manage)?)?);
+            inner.storage = Some(Storage {
+                config_path: dir.path().join("../unused/config.json"),
+                root: dir.path().to_owned(),
+            });
+            Ok(bridge)
+        };
+        let send = async |state: &Arc<BridgeState>,
+                          ticket: &str|
+               -> Result<(StatusCode, serde_json::Value)> {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/conflicts")
+                .header("host", "127.0.0.1:47831")
+                .header("origin", "https://sync.example.com")
+                .header(BRIDGE_HEADER, "1")
+                .header("content-type", "application/json")
+                .body(serde_json::json!({"ticket":ticket}).to_string().into())?;
+            let response = handle(state.clone(), "127.0.0.1:47831", request).await;
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 1 << 20).await?;
+            Ok((status, serde_json::from_slice(&body)?))
+        };
+        let sign = |seed: u8, device: &str, operation: Operation, time: i64| -> Result<String> {
+            Ticket::new(
+                "https://sync.example.com".into(),
+                device.into(),
+                operation,
+                time,
+            )?
+            .sign(&ed25519_dalek::SigningKey::from_bytes(&[seed; 32]))
+        };
+        let read = Operation::Read {
+            id: crate::auth_protocol::hash(&name),
+        };
+        let state = bridge(true, false)?;
+        let ticket = sign(7, "test", read.clone(), now())?;
+        let (status, value) = send(&state, &ticket).await?;
+        assert_eq!(
+            (status, value["text"].as_str()),
+            (StatusCode::OK, Some("mine"))
+        );
+        let (status, value) = send(&state, &ticket).await?;
+        assert_eq!(
+            (status, value["error"].as_str()),
+            (StatusCode::CONFLICT, Some("ticket_used"))
+        );
+        // Nor may a ticket used before a restart be replayed after it.
+        let error = send(
+            &state,
+            &sign(7, "test", read.clone(), state.started_at - 1)?,
+        )
+        .await?
+        .1;
+        assert_eq!(error["error"], "ticket_used");
+        for ticket in [
+            sign(7, "other", read.clone(), now())?,
+            sign(8, "test", read.clone(), now())?,
+            sign(7, "test", read.clone(), now() - 61)?,
+            "x.y".into(),
+        ] {
+            let (status, value) = send(&state, &ticket).await?;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(value["error"], "invalid_ticket");
+        }
+        // A grant challenge is not a conflict ticket, and conversely.
+        let challenge = Challenge {
+            version: 1,
+            challenge_id: "a".repeat(64),
+            session_binding: "b".repeat(64),
+            origin: "https://sync.example.com".into(),
+            audience: "https://sync.example.com".into(),
+            scope: "files.manage".into(),
+            issued_at: now(),
+            expires_at: now() + 60,
+            expected_device_id: None,
+        }
+        .sign(&ed25519_dalek::SigningKey::from_bytes(&[7; 32]))?;
+        assert_eq!(send(&state, &challenge).await?.0, StatusCode::FORBIDDEN);
+        assert!(
+            state
+                .api
+                .verify_status_ticket(&sign(7, "test", read.clone(), now())?)
+                .is_err()
+        );
+        let resolve = Operation::Resolve {
+            id: crate::auth_protocol::hash(&name),
+            version: "c".repeat(64),
+            resolution: Resolution::KeepServer,
+            revision: 0,
+            sha256: None,
+        };
+        let error = send(&state, &sign(7, "test", resolve.clone(), now())?)
+            .await?
+            .1;
+        assert_eq!(error["error"], "files_manage_disabled");
+        let error = send(
+            &bridge(false, true)?,
+            &sign(7, "test", read.clone(), now())?,
+        )
+        .await?
+        .1;
+        assert_eq!(error["error"], "files_read_disabled");
+        assert!(store.join(&name).exists());
+        // The policy precedes the ticket, and a bridge without a mirror has
+        // nothing to serve.
+        for (key, value) in [
+            ("origin", "https://other.example.com"),
+            (BRIDGE_HEADER, "0"),
+            ("content-type", "text/plain"),
+        ] {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/v1/conflicts")
+                .header("host", "127.0.0.1:47831")
+                .header("origin", "https://sync.example.com")
+                .header(BRIDGE_HEADER, "1")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))?;
+            request.headers_mut().insert(key, value.parse()?);
+            assert_eq!(
+                handle(state.clone(), "127.0.0.1:47831", request)
+                    .await
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let without = super::tests::state()?;
+        assert_eq!(send(&without, &ticket).await?.0, StatusCode::NOT_FOUND);
+        let limited = bridge(true, false)?;
+        for index in 0..61 {
+            let expected = if index < 60 {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            };
+            assert_eq!(send(&limited, "invalid").await?.0, expected);
+        }
+        assert_eq!(
+            limited.attempts.lock().unwrap().len(),
+            0,
+            "separate from presence"
         );
         Ok(())
     }

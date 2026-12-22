@@ -1032,7 +1032,7 @@ dependencies = [
 [[package]]
 name = "mysync-protocol"
 version = "0.4.0"
-source = "git+https://github.com/alexbertho/mysyncfiles-server?rev=d59c38503b72991d26f9032a920eee6943997334#d59c38503b72991d26f9032a920eee6943997334"
+source = "git+https://github.com/alexbertho/mysyncfiles-server?rev=546145bff79e80d13f9a866f9343ccbd8686a17c#546145bff79e80d13f9a866f9343ccbd8686a17c"
 dependencies = [
  "anyhow",
  "base64",

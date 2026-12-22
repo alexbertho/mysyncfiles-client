@@ -137,15 +137,15 @@ enum WebStatusAction {
 enum WebFilesAction {
     /// Allow read-only browser file sessions
     Enable,
-    /// Refuse new browser file sessions, including uploads and directory management
+    /// Refuse new browser file sessions, including uploads and management
     Disable,
     /// Allow browser uploads as well (requires read access to be enabled)
     EnableUpload,
     /// Refuse new browser upload authorizations
     DisableUpload,
-    /// Allow browser directory renames and deletions (requires read access)
+    /// Allow browser directory changes, file replacements and conflict resolutions (requires read access)
     EnableManage,
-    /// Refuse new browser directory management authorizations
+    /// Refuse new browser management authorizations
     DisableManage,
     /// Allow editing existing Python and C files (requires read access)
     EnableEdit,

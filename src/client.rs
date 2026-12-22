@@ -16,6 +16,7 @@ pub use crate::local_fs::ScanIssue;
 use crate::model::Entry;
 
 mod api;
+pub mod conflicts;
 mod enrollment;
 pub mod local_api;
 mod metrics;
@@ -885,7 +886,15 @@ pub async fn daemon(config_path: &Path) -> Result<()> {
     // The guard closes listeners and aborts requests on every exit, including
     // cancellation, terminal errors and successful auto-update restarts.
     let _bridge = if config.web_status_enabled {
-        match local_api::LocalBridge::start(api.clone(), activity.clone()) {
+        let profile = local_api::BridgeProfile {
+            api: api.clone(),
+            activity: activity.clone(),
+            storage: Some(conflicts::Storage {
+                config_path: config_path.to_owned(),
+                root: config.root.clone(),
+            }),
+        };
+        match local_api::LocalBridge::start_many(vec![profile]) {
             Ok(bridge) => Some(bridge),
             Err(error) => {
                 eprintln!("web status bridge disabled: {error:#}; synchronization continues");

@@ -10,7 +10,18 @@ use rustix::{
 };
 use uuid::Uuid;
 
-use crate::model::valid_path;
+use crate::{
+    auth_protocol::hash,
+    conflict_protocol::{Conflict, Conflicts, LIST_LIMIT, MAX_COPIES, TEXT_BYTES, numbered_path},
+    model::valid_path,
+};
+
+const CONFLICTS: &str = ".mysync-conflicts";
+const CONFLICT_MARK: &str = ".conflict-";
+const CONFLICT_SUFFIX: usize = CONFLICT_MARK.len() + 32;
+// Displaying conflicts must stay bounded whatever accumulated in the store.
+const CONFLICT_SCAN_LIMIT: usize = 20_000;
+const CONFLICT_PATH_BYTES: usize = 1024 * 1024;
 
 /// One reusable inotify instance per mirror: closing an instance may wait for
 /// a kernel grace period, so creating/destroying one for every file is costly.
@@ -130,6 +141,18 @@ impl LocalEntry {
         }
     }
 
+    pub fn exists(&self) -> Result<bool> {
+        match fs::statat(
+            &*self.directory.0,
+            self.name.as_str(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(_) => Ok(true),
+            Err(Errno::NOENT) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Kernel-atomic emptiness check: never recursively delete user contents.
     pub fn remove_empty_directory(&self) -> Result<bool> {
         match fs::unlinkat(&*self.directory.0, self.name.as_str(), AtFlags::REMOVEDIR) {
@@ -173,6 +196,33 @@ impl LocalEntry {
         // move. Keep using the pinned descriptors, including after a rename.
         destination.directory.0.sync_all()?;
         self.directory.0.sync_all()
+    }
+
+    /// Atomically swap two existing entries: neither name is ever missing.
+    /// Refused by filesystems without this guarantee, never emulated.
+    pub fn exchange(&self, other: &Self) -> std::io::Result<()> {
+        fs::renameat_with(
+            &*self.directory.0,
+            self.name.as_str(),
+            &*other.directory.0,
+            other.name.as_str(),
+            RenameFlags::EXCHANGE,
+        )?;
+        other.directory.0.sync_all()?;
+        self.directory.0.sync_all()
+    }
+
+    /// Server blobs are immutable: a second name preserves one without a copy.
+    #[allow(dead_code)]
+    pub fn link_to(&self, destination: &Self) -> std::io::Result<()> {
+        fs::linkat(
+            &*self.directory.0,
+            self.name.as_str(),
+            &*destination.directory.0,
+            destination.name.as_str(),
+            AtFlags::empty(),
+        )?;
+        destination.directory.0.sync_all()
     }
 
     pub fn remove(&self) -> Result<()> {
@@ -256,14 +306,22 @@ impl Mirror {
     pub fn visit_files(
         &self,
         conflicts: bool,
+        visit: impl FnMut(String, File) -> Result<()>,
+    ) -> Result<Vec<ScanIssue>> {
+        let start = if conflicts { CONFLICTS } else { "" };
+        self.walk(start, conflicts, usize::MAX, visit)
+    }
+
+    /// `limit` bounds the directory entries examined, not only those visited.
+    fn walk(
+        &self,
+        start: &str,
+        conflicts: bool,
+        mut limit: usize,
         mut visit: impl FnMut(String, File) -> Result<()>,
     ) -> Result<Vec<ScanIssue>> {
         let mut issues = Vec::new();
-        let mut pending = vec![if conflicts {
-            ".mysync-conflicts".to_owned()
-        } else {
-            String::new()
-        }];
+        let mut pending = vec![start.to_owned()];
         while let Some(path) = pending.pop() {
             let result: Result<()> = (|| {
                 let mut directory = Some(self.root.clone());
@@ -286,6 +344,11 @@ impl Mirror {
                     {
                         continue;
                     }
+                    if limit == 0 {
+                        pending.clear();
+                        bail!("too many entries to examine");
+                    }
+                    limit -= 1;
                     let relative = if path.is_empty() {
                         name.to_string()
                     } else {
@@ -369,14 +432,14 @@ impl Mirror {
         if !valid_path(path) {
             bail!("invalid conflict path: {path}");
         }
-        let mut directory = self.root.child(".mysync-conflicts", true)?.unwrap();
+        let mut directory = self.root.child(CONFLICTS, true)?.unwrap();
         let (parent, filename) = path.rsplit_once('/').unwrap_or(("", path));
         if !parent.is_empty() {
             for component in parent.split('/') {
                 directory = directory.child(component, true)?.unwrap();
             }
         }
-        let suffix = format!(".conflict-{}", Uuid::new_v4().simple());
+        let suffix = format!("{CONFLICT_MARK}{}", Uuid::new_v4().simple());
         // The source filename may already occupy all 255 bytes allowed by Linux.
         let mut length = filename.len().min(255 - suffix.len());
         while !filename.is_char_boundary(length) {
@@ -384,11 +447,229 @@ impl Mirror {
         }
         let name = format!("{}{suffix}", &filename[..length]);
         let display = if parent.is_empty() {
-            format!(".mysync-conflicts/{name}")
+            format!("{CONFLICTS}/{name}")
         } else {
-            format!(".mysync-conflicts/{parent}/{name}")
+            format!("{CONFLICTS}/{parent}/{name}")
         };
         Ok((directory.entry(name), display))
+    }
+
+    /// Visit one private store without following links. False means that some
+    /// items could not be examined, or that there were too many.
+    pub fn visit_conflicts(
+        &self,
+        store: &str,
+        mut visit: impl FnMut(&str, File) -> Result<()>,
+    ) -> Result<bool> {
+        let start = conflict_store(store);
+        let issues = self.walk(&start, true, CONFLICT_SCAN_LIMIT, |path, file| {
+            visit(&path[start.len() + 1..], file)
+        })?;
+        Ok(issues.is_empty())
+    }
+
+    pub fn conflicts(
+        &self,
+        store: &str,
+        mut copy_path: impl FnMut(&ConflictOrigin) -> Result<Option<String>>,
+    ) -> Result<Conflicts> {
+        let mut listed = Vec::new();
+        let mut unlisted = false;
+        let mut bytes = 0;
+        let examined = self.visit_conflicts(store, |path, file| {
+            let Some(origin) = ConflictOrigin::parse(path) else {
+                unlisted = true;
+                return Ok(());
+            };
+            bytes += path.len();
+            if listed.len() >= LIST_LIMIT || bytes > CONFLICT_PATH_BYTES {
+                unlisted = true;
+                return Ok(());
+            }
+            let metadata = file.metadata()?;
+            listed.push(Conflict {
+                id: hash(path),
+                version: conflict_version(&file)?,
+                truncated: origin.truncated,
+                directory: origin.directory.is_some(),
+                size: metadata.len(),
+                modified_at: std::os::unix::fs::MetadataExt::mtime(&metadata).max(0),
+                copy_path: copy_path(&origin)?,
+                path: origin.path,
+            });
+            Ok(())
+        })?;
+        listed.sort_by(|a, b| (&a.path, &a.id).cmp(&(&b.path, &b.id)));
+        Ok(Conflicts {
+            conflicts: listed,
+            complete: examined && !unlisted,
+        })
+    }
+
+    /// Only a listed file can be found: the request supplies a digest, which
+    /// selects one of the paths enumerated here, and never a path.
+    pub fn conflict(&self, store: &str, id: &str) -> Result<Option<ConflictCopy>> {
+        let mut found = None;
+        self.visit_conflicts(store, |path, _| {
+            if found.is_none() && hash(path) == id {
+                found = ConflictOrigin::parse(path).map(|origin| (path.to_owned(), origin));
+            }
+            Ok(())
+        })?;
+        let Some((path, origin)) = found else {
+            return Ok(None);
+        };
+        let mut directories = vec![self.root.clone()];
+        let path = format!("{}/{path}", conflict_store(store));
+        let (parent, name) = path.rsplit_once('/').unwrap();
+        for component in parent.split('/') {
+            let Some(child) = directories.last().unwrap().child(component, false)? else {
+                return Ok(None);
+            };
+            directories.push(child);
+        }
+        let entry = directories.last().unwrap().entry(name.to_owned());
+        let Some(file) = entry.read()? else {
+            return Ok(None);
+        };
+        Ok(Some(ConflictCopy {
+            version: conflict_version(&file)?,
+            entry,
+            file,
+            origin,
+            parents: directories
+                .into_iter()
+                .zip(parent.split('/').map(str::to_owned))
+                .skip(1)
+                .map(|(directory, name)| directory.entry(name))
+                .collect(),
+        }))
+    }
+}
+
+fn conflict_store(store: &str) -> String {
+    if store.is_empty() {
+        CONFLICTS.to_owned()
+    } else {
+        format!("{CONFLICTS}/{store}")
+    }
+}
+
+/// Identifies the exact inode and contents that were displayed: the kernel
+/// updates ctime on every write, even when a program restores mtime.
+fn conflict_version(file: &File) -> Result<String> {
+    use std::{os::unix::fs::MetadataExt, time::Duration};
+    let mut m = file.metadata()?;
+    // Kernels may only advance this clock every 10 ms. Let a recent tick end,
+    // or a later write of the same length could keep the same identity.
+    let tick = Duration::from_millis(20);
+    let changed = Duration::new(m.ctime().max(0) as u64, m.ctime_nsec() as u32);
+    let age = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .saturating_sub(changed);
+    if age < tick {
+        std::thread::sleep(tick - age);
+        m = file.metadata()?;
+    }
+    Ok(hash(format!(
+        "{}:{}:{}:{}:{}:{}:{}",
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec()
+    )))
+}
+
+/// What the name of a private copy still tells about the original file.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ConflictOrigin {
+    pub path: String,
+    pub truncated: bool,
+    /// Length of the displaced directory in `path`, when a whole directory
+    /// was set aside and the file is somewhere below it.
+    pub directory: Option<usize>,
+}
+
+impl ConflictOrigin {
+    fn parse(path: &str) -> Option<Self> {
+        let mut start = path.len();
+        // The file itself first: its parents may legitimately look alike.
+        for component in path.rsplit('/') {
+            start -= component.len();
+            let end = start + component.len();
+            if let Some(name) = original_name(component) {
+                let directory = (end != path.len()).then_some(start + name.len());
+                let path = format!("{}{name}{}", &path[..start], &path[end..]);
+                return valid_path(&path).then_some(Self {
+                    path,
+                    // conflict_entry() may cut up to three more bytes to stay
+                    // on a character boundary. Exact names of that length
+                    // cannot be told apart, so never trust them.
+                    truncated: name.len() + CONFLICT_SUFFIX > 255 - 4,
+                    directory,
+                });
+            }
+            start = start.saturating_sub(1);
+        }
+        None
+    }
+
+    /// Names to try, in order, when both versions are kept. A displaced
+    /// directory is renamed as a whole, so that its files stay together.
+    pub fn copies(&self) -> impl Iterator<Item = String> {
+        let (name, rest) = self
+            .path
+            .split_at(self.directory.unwrap_or(self.path.len()));
+        (1..=MAX_COPIES).filter_map(move |number| {
+            let path = numbered_path(name, number, self.directory.is_some())? + rest;
+            valid_path(&path).then_some(path)
+        })
+    }
+}
+
+fn original_name(component: &str) -> Option<&str> {
+    let split = component.len().checked_sub(CONFLICT_SUFFIX)?;
+    let id = component.get(split..)?.strip_prefix(CONFLICT_MARK)?;
+    (split > 0
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then(|| &component[..split])
+}
+
+pub(crate) struct ConflictCopy {
+    pub entry: LocalEntry,
+    pub file: File,
+    pub version: String,
+    pub origin: ConflictOrigin,
+    parents: Vec<LocalEntry>,
+}
+
+impl ConflictCopy {
+    /// Decided from the content only, never from the name.
+    pub fn text(&self) -> Result<Option<String>> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        (&self.file)
+            .take(TEXT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > TEXT_BYTES || bytes.contains(&0) {
+            return Ok(None);
+        }
+        Ok(String::from_utf8(bytes).ok())
+    }
+
+    /// Tidy up directories emptied by a resolution, never their contents.
+    /// Callers exclude concurrent conflict_entry() calls on the same store.
+    pub fn remove_empty_parents(&self) {
+        for parent in self.parents.iter().rev() {
+            if !parent.remove_empty_directory().unwrap_or(false) {
+                break;
+            }
+        }
     }
 }
 
@@ -420,6 +701,106 @@ mod tests {
         // Reusing the instance must ignore the previous watch's removal event.
         let next = changes.watch(&file)?;
         assert!(next.unchanged());
+        Ok(())
+    }
+
+    #[test]
+    fn conflict_names_reveal_origins_directories_and_possible_truncation() {
+        let id = "0123456789abcdef".repeat(2);
+        let parse = |path: String| ConflictOrigin::parse(&path);
+        let origin = parse(format!("a/notes.txt.conflict-{id}")).unwrap();
+        assert_eq!(
+            (origin.path.as_str(), origin.directory),
+            ("a/notes.txt", None)
+        );
+        assert!(!origin.truncated);
+        assert_eq!(origin.copies().next().unwrap(), "a/notes (1).txt");
+        let origin = parse(format!("a/dir.v1.conflict-{id}/b/c.txt")).unwrap();
+        assert_eq!(origin.path, "a/dir.v1/b/c.txt");
+        assert_eq!(origin.directory, Some("a/dir.v1".len()));
+        assert_eq!(origin.copies().next().unwrap(), "a/dir.v1 (1)/b/c.txt");
+        // A synchronized name which itself looks like a private copy.
+        let origin = parse(format!("d.conflict-{id}/x.conflict-{id}.conflict-{id}")).unwrap();
+        assert_eq!(
+            (origin.path, origin.directory),
+            (format!("d.conflict-{id}/x.conflict-{id}"), None)
+        );
+        for path in [
+            "plain.txt".into(),
+            format!(".conflict-{id}"),
+            format!("a.conflict-{}", id.to_uppercase()),
+            format!("a.conflict-{id}0"),
+            format!("a\\b.conflict-{id}"),
+            format!("é{}", "x".repeat(41)),
+        ] {
+            assert_eq!(parse(path.clone()), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn conflict_store_is_confined_bounded_and_selected_by_digest() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let id = "a".repeat(32);
+        std::fs::write(outside.path().join(format!("x.conflict-{id}")), b"secret")?;
+        let mirror = Mirror::open(temp.path())?;
+        let none = |_: &ConflictOrigin| Ok(None);
+        assert!(
+            mirror.conflicts("", none)?.complete,
+            "an absent store is empty"
+        );
+        for length in [205, 212, 213, 255] {
+            let (entry, _) = mirror.conflict_entry(&format!("web/{}", "x".repeat(length)))?;
+            let file = mirror.download_file()?;
+            file.entry.move_to(&entry)?;
+        }
+        let (long, _) = mirror.conflict_entry(&format!("web/{}", "é".repeat(127)))?;
+        mirror.download_file()?.entry.move_to(&long)?;
+        let list = mirror.conflicts("web", none)?;
+        assert!(list.complete);
+        let mut truncated: Vec<_> = list
+            .conflicts
+            .iter()
+            .map(|item| (item.path.len(), item.truncated))
+            .collect();
+        truncated.sort();
+        assert_eq!(
+            truncated,
+            [
+                (205, false),
+                (212, true),
+                (212, true),
+                (213, true),
+                (213, true)
+            ]
+        );
+        // A digest from another store, or from outside, never selects a file.
+        assert!(mirror.conflict("", &list.conflicts[0].id)?.is_none());
+        assert!(mirror.conflict("web", &hash("../escape"))?.is_none());
+        let copy = mirror.conflict("web", &list.conflicts[0].id)?.unwrap();
+        assert_eq!(copy.version, list.conflicts[0].version);
+        // Neither a linked file nor a linked directory is listed or opened.
+        let store = temp.path().join(".mysync-conflicts");
+        symlink(outside.path(), store.join("linked"))?;
+        let name = format!("x.conflict-{id}");
+        symlink(outside.path().join(&name), store.join(&name))?;
+        let list = mirror.conflicts("", none)?;
+        assert!(!list.complete);
+        assert_eq!(list.conflicts.len(), 5);
+        assert!(mirror.conflict("", &hash(&name))?.is_none());
+        assert!(
+            mirror
+                .conflict("", &hash(format!("linked/{name}")))?
+                .is_none()
+        );
+        // The listing itself is bounded.
+        for index in 0..LIST_LIMIT {
+            std::fs::write(store.join(format!("f{index}.conflict-{id}")), b"")?;
+        }
+        let list = mirror.conflicts("", none)?;
+        assert!(!list.complete);
+        assert_eq!(list.conflicts.len(), LIST_LIMIT);
         Ok(())
     }
 
