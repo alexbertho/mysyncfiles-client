@@ -299,7 +299,15 @@ if ! reported=$("$tmp/mysync" --version 2>"$tmp/probe-error"); then
     if command -v ldd >/dev/null 2>&1 && ldd "$tmp/mysync" 2>/dev/null | grep -q 'not found'; then
         case "$distribution" in
             debian) offer_packages 'tpm2-tools openssl' ;;
-            arch) offer_packages 'tpm2-tss openssl' ;;
+            arch)
+                # Releases link OpenSSL 3, which Arch ships separately since OpenSSL 4.
+                if ldd "$tmp/mysync" 2>/dev/null | grep -Eq 'lib(ssl|crypto)\.so\.3 => not found' &&
+                    pacman -Si openssl-3 >/dev/null 2>&1; then
+                    offer_packages 'tpm2-tss openssl-3'
+                else
+                    offer_packages 'tpm2-tss openssl'
+                fi
+                ;;
             *) die 'Signed client needs native TPM/OpenSSL libraries; install them using your distribution package manager, then retry.' ;;
         esac
         reported=$("$tmp/mysync" --version) || die 'Signed client still cannot run after installing native libraries.'
